@@ -1,0 +1,19 @@
+[package]
+name = "ha-agent-backend-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Audio, privacy (webcam/microphone), and MPRIS media backend for ha-linux-agent"
+
+[dependencies]
+ha-agent-core.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zbus.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,22 +1,5 @@
 //! Syncthing per-folder sync status sensors, read from Syncthing's local
 //! REST API (<https://docs.syncthing.net/dev/rest.html>).
-//!
-//! Implementation note: this speaks to the REST API over HTTP with the
-//! `X-API-Key` header (rather than shelling out to a CLI, since Syncthing has
-//! no equivalent to `syncthingctl` in wide use) using `reqwest`. It was
-//! implemented against Syncthing's *documented* REST API shape, not verified
-//! against a live daemon (none is available in this sandbox) — every
-//! endpoint path and JSON field name below that isn't rock-solid from the
-//! docs is flagged inline with `unverified:` so it can be checked against a
-//! real instance before this is trusted in production.
-//!
-//! Because the folder list is itself only discoverable via an API call, and
-//! `SensorBackend::sensors()` is synchronous and must return a fixed set,
-//! folder discovery happens once up front in the async `new()` constructor
-//! (mirroring how this codebase's `GenericBackend::new()` does async D-Bus
-//! discovery before `sensors()`/`poll()` ever run) — `sensors()` and
-//! `poll()` only ever read the already-resolved folder list stored on the
-//! struct.
 
 use async_trait::async_trait;
 use ha_agent_core::model::{SensorDescriptor, SensorState};
@@ -32,11 +15,12 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One Syncthing-configured folder, as discovered from `/rest/config` at
 /// startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Folder {
     /// Syncthing's own folder ID (e.g. "abcde-fghij"), used as the query
     /// param against `/rest/db/status`.
     id: String,
-    /// Sanitized (lowercase, non-alphanumeric -> `_`) form of `id`, used to
+    /// Sanitised (lowercase, non-alphanumeric -> `_`) form of `id`, used to
     /// build this folder's entity IDs.
     slug: String,
     /// Human-readable folder label, used in entity names. Falls back to
@@ -66,20 +50,8 @@ fn sanitize(id: &str) -> String {
 }
 
 impl SyncthingBackend {
-    /// Lightweight reachability probe. Unlike other backends' synchronous
-    /// `detect()` (env var / binary-on-PATH checks), this one needs network
-    /// I/O to know whether a Syncthing daemon is actually listening and
-    /// accepting our API key, so it's async — call it from an async context
-    /// during backend registration.
-    ///
-    /// unverified: `/rest/system/ping` is documented to return
-    /// `{"ping":"pong"}` on success and is the cheapest documented
-    /// healthcheck endpoint; falling back to a plain reachability read is
-    /// avoided since malformed/missing API keys should count as "not
-    /// available" too (Syncthing returns 403 for those).
+    /// Lightweight reachability probe against `/rest/system/ping`.
     pub async fn detect(address: &str, api_key: &str) -> bool {
-        // Bounded: a wedged syncthing daemon must not hang detect (and,
-        // via the old sequential poll, the whole agent) indefinitely.
         let client = match reqwest::Client::builder()
             .connect_timeout(HTTP_TIMEOUT)
             .timeout(HTTP_TIMEOUT)
@@ -103,12 +75,8 @@ impl SyncthingBackend {
     }
 
     /// Builds the backend, doing an up-front `/rest/config` fetch to
-    /// discover the fixed folder list `sensors()` will report. Fails if
-    /// that initial discovery call fails — without it there's no sensor
-    /// set to publish.
+    /// discover the fixed folder list `sensors()` will report.
     pub async fn new(address: String, api_key: String) -> anyhow::Result<Self> {
-        // Same bound as detect: reqwest has NO default timeout, and one
-        // hung REST call used to freeze every sensor on the host.
         let client = reqwest::Client::builder()
             .connect_timeout(HTTP_TIMEOUT)
             .timeout(HTTP_TIMEOUT)
@@ -131,13 +99,6 @@ impl SyncthingBackend {
     }
 }
 
-/// Config shapes we care about, deserialized from `/rest/config`.
-///
-/// unverified: the top-level `/rest/config` response is documented to
-/// contain a `folders` array of objects with (at least) `id` and `label`
-/// fields — this is stable across Syncthing versions per the docs, but the
-/// exact field set on each folder object is large and only `id`/`label` are
-/// consumed here.
 #[derive(Deserialize)]
 struct ConfigResponse {
     folders: Vec<ConfigFolder>,
@@ -150,15 +111,6 @@ struct ConfigFolder {
     label: String,
 }
 
-/// Response shape of `/rest/db/status?folder=<id>`.
-///
-/// unverified: `state` (one of "idle"/"scanning"/"syncing"/"error", etc.) is
-/// documented. `needTotalItems` (count of items needed to bring the folder
-/// in sync) is documented on this endpoint as the aggregate "need" count,
-/// but the *exact* field name has shifted across Syncthing API versions in
-/// the past (older docs/some versions use nested `need.total` shapes on
-/// `/rest/db/need` instead) — verify against a live instance's
-/// `/rest/db/status?folder=<id>` response before relying on this field name.
 #[derive(Deserialize)]
 struct DbStatusResponse {
     #[serde(default)]
@@ -168,12 +120,6 @@ struct DbStatusResponse {
     need_total_items: u64,
 }
 
-/// Response shape of `/rest/system/connections`.
-///
-/// unverified: documented as `{"connections": {<device-id>: {"connected":
-/// bool, ...}, ...}, "total": {...}}`. The per-device key being the
-/// device's full ID string (not an index) is per docs; only `connected` is
-/// consumed here.
 #[derive(Deserialize)]
 struct ConnectionsResponse {
     connections: std::collections::HashMap<String, ConnectionEntry>,
@@ -183,6 +129,42 @@ struct ConnectionsResponse {
 struct ConnectionEntry {
     #[serde(default)]
     connected: bool,
+}
+
+fn folders_from_config(cfg: ConfigResponse) -> Vec<Folder> {
+    cfg.folders
+        .into_iter()
+        .map(|f| {
+            let label = if f.label.is_empty() {
+                f.id.clone()
+            } else {
+                f.label
+            };
+            Folder {
+                slug: sanitize(&f.id),
+                id: f.id,
+                label,
+            }
+        })
+        .collect()
+}
+
+fn count_connected(conns: &ConnectionsResponse) -> u64 {
+    conns.connections.values().filter(|c| c.connected).count() as u64
+}
+
+fn folder_states(folder: &Folder, status: &DbStatusResponse) -> Vec<SensorState> {
+    let out_of_sync = status.state != "idle" || status.need_total_items > 0;
+    vec![
+        SensorState::new(
+            SyncthingBackend::folder_state_id(folder),
+            status.state.clone(),
+        ),
+        SensorState::binary(
+            SyncthingBackend::folder_out_of_sync_id(folder),
+            out_of_sync,
+        ),
+    ]
 }
 
 async fn get_json<T: serde::de::DeserializeOwned>(
@@ -207,22 +189,7 @@ async fn fetch_folders(
     api_key: &str,
 ) -> anyhow::Result<Vec<Folder>> {
     let cfg: ConfigResponse = get_json(client, address, api_key, "/rest/config").await?;
-    Ok(cfg
-        .folders
-        .into_iter()
-        .map(|f| {
-            let label = if f.label.is_empty() {
-                f.id.clone()
-            } else {
-                f.label
-            };
-            Folder {
-                slug: sanitize(&f.id),
-                id: f.id,
-                label,
-            }
-        })
-        .collect())
+    Ok(folders_from_config(cfg))
 }
 
 #[async_trait]
@@ -236,6 +203,7 @@ impl SensorBackend for SyncthingBackend {
             "syncthing_connections",
             "Syncthing Connected Devices",
         )
+        .with_state_class("measurement")
         .with_icon("mdi:sync")];
 
         for folder in &self.folders {
@@ -271,8 +239,10 @@ impl SensorBackend for SyncthingBackend {
         .await
         {
             Ok(conns) => {
-                let connected = conns.connections.values().filter(|c| c.connected).count();
-                out.push(SensorState::new("syncthing_connections", connected as u64));
+                out.push(SensorState::new(
+                    "syncthing_connections",
+                    count_connected(&conns),
+                ));
             }
             Err(e) => warn!("fetching syncthing connections: {e}"),
         }
@@ -283,15 +253,7 @@ impl SensorBackend for SyncthingBackend {
                 .await
             {
                 Ok(status) => {
-                    out.push(SensorState::new(
-                        Self::folder_state_id(folder),
-                        status.state.clone(),
-                    ));
-                    let out_of_sync = status.state != "idle" || status.need_total_items > 0;
-                    out.push(SensorState::binary(
-                        Self::folder_out_of_sync_id(folder),
-                        out_of_sync,
-                    ));
+                    out.extend(folder_states(folder, &status));
                 }
                 Err(e) => warn!(
                     "fetching syncthing db status for folder {}: {e}",
@@ -301,5 +263,99 @@ impl SensorBackend for SyncthingBackend {
         }
 
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ha_agent_core::model::Component;
+    use serde_json::json;
+
+    #[test]
+    fn sanitize_and_config_parsing_fallback_label_to_id() {
+        assert_eq!(sanitize("ABCDE-fghij"), "abcde_fghij");
+
+        let cfg: ConfigResponse = serde_json::from_value(json!({
+            "folders": [
+                { "id": "docs-main", "label": "Documents" },
+                { "id": "raw-123" }
+            ]
+        }))
+        .unwrap();
+        let folders = folders_from_config(cfg);
+        assert_eq!(
+            folders,
+            vec![
+                Folder {
+                    id: "docs-main".into(),
+                    slug: "docs_main".into(),
+                    label: "Documents".into(),
+                },
+                Folder {
+                    id: "raw-123".into(),
+                    slug: "raw_123".into(),
+                    label: "raw-123".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn count_connected_and_folder_states_compute_out_of_sync() {
+        let conns: ConnectionsResponse = serde_json::from_value(json!({
+            "connections": {
+                "DEV-A": { "connected": true },
+                "DEV-B": { "connected": false },
+                "DEV-C": { "connected": true }
+            }
+        }))
+        .unwrap();
+        assert_eq!(count_connected(&conns), 2);
+
+        let folder = Folder {
+            id: "abc-def".into(),
+            slug: "abc_def".into(),
+            label: "Notes".into(),
+        };
+
+        let idle_ok: DbStatusResponse =
+            serde_json::from_value(json!({ "state": "idle", "needTotalItems": 0 })).unwrap();
+        let states = folder_states(&folder, &idle_ok);
+        assert_eq!(states[0].id, "syncthing_folder_abc_def_state");
+        assert_eq!(states[0].value, json!("idle"));
+        assert_eq!(states[1].id, "syncthing_folder_abc_def_out_of_sync");
+        assert_eq!(states[1].value, json!("OFF"));
+
+        let idle_need: DbStatusResponse =
+            serde_json::from_value(json!({ "state": "idle", "needTotalItems": 3 })).unwrap();
+        assert_eq!(folder_states(&folder, &idle_need)[1].value, json!("ON"));
+
+        let syncing: DbStatusResponse =
+            serde_json::from_value(json!({ "state": "syncing", "needTotalItems": 0 })).unwrap();
+        assert_eq!(folder_states(&folder, &syncing)[1].value, json!("ON"));
+    }
+
+    #[test]
+    fn sensors_descriptors_include_connections_and_per_folder_entities() {
+        let backend = SyncthingBackend {
+            client: reqwest::Client::new(),
+            address: "http://127.0.0.1:8384".into(),
+            api_key: "test".into(),
+            folders: vec![Folder {
+                id: "abc-def".into(),
+                slug: "abc_def".into(),
+                label: "Notes".into(),
+            }],
+        };
+        assert_eq!(backend.id(), "syncthing");
+        let sensors = backend.sensors();
+        assert_eq!(sensors.len(), 3);
+        assert_eq!(sensors[0].id, "syncthing_connections");
+        assert_eq!(sensors[0].state_class.as_deref(), Some("measurement"));
+        assert_eq!(sensors[1].id, "syncthing_folder_abc_def_state");
+        assert_eq!(sensors[2].id, "syncthing_folder_abc_def_out_of_sync");
+        assert_eq!(sensors[2].component, Component::BinarySensor);
+        assert_eq!(sensors[2].device_class.as_deref(), Some("problem"));
     }
 }

@@ -12,6 +12,9 @@ members = [
     "crates/backend-lutris",
     "crates/backend-gamescope",
     "crates/backend-hardware",
+    "crates/backend-systemd",
+    "crates/backend-network",
+    "crates/backend-containers",
     "crates/agentd",
 ]
 
@@ -35,6 +38,9 @@ ha-agent-backend-launcher = { path = "crates/backend-launcher" }
 ha-agent-backend-lutris = { path = "crates/backend-lutris" }
 ha-agent-backend-gamescope = { path = "crates/backend-gamescope" }
 ha-agent-backend-hardware = { path = "crates/backend-hardware" }
+ha-agent-backend-systemd = { path = "crates/backend-systemd" }
+ha-agent-backend-network = { path = "crates/backend-network" }
+ha-agent-backend-containers = { path = "crates/backend-containers" }
 
 anyhow = "1"
 async-trait = "0.1"

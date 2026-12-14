@@ -741,6 +741,8 @@ name = "ha-linux-agentd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ha-agent-backend-audio",
+ "ha-agent-backend-containers",
  "ha-agent-backend-gamescope",
  "ha-agent-backend-generic",
  "ha-agent-backend-hardware",
@@ -748,8 +750,12 @@ dependencies = [
  "ha-agent-backend-kde",
  "ha-agent-backend-launcher",
  "ha-agent-backend-lutris",
+ "ha-agent-backend-network",
  "ha-agent-backend-niri",
  "ha-agent-backend-syncthing",
+ "ha-agent-backend-systemd",
+ "ha-agent-backend-updates",
+ "ha-agent-backend-wayland",
  "ha-agent-backend-zfs",
  "ha-agent-core",
  "serde_json",

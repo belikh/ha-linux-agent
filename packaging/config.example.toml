@@ -24,6 +24,13 @@ poll_interval_secs = 30
 # when Home Assistant restarts — HA recommends the delay to avoid an IO
 # spike across many devices. 0 disables it.
 discovery_jitter_secs = 30
+# Periodic discovery + availability re-announce (seconds) so broker restarts
+# with empty retained stores self-heal. 0 disables it.
+reassert_interval_secs = 300
+# Suppress unchanged state publishes to keep Home Assistant's recorder lean;
+# a heartbeat still publishes well before expire_after.
+change_only = true
+# heartbeat_interval_secs = 60
 
 # Persisted agent state (last-discovery.json, used to clear stale entities
 # when the sensor/command set changes). The NixOS module provides this via
@@ -35,6 +42,60 @@ enable = true
 # Mount points to report disk usage for. Empty = report "/" only.
 disks = []
 notifications = true
+# Opt-in reboot, shutdown and hibernate buttons via systemd-logind.
+power_actions = false
+# Expose power-profiles-daemon active profile as a select when installed.
+power_profiles = true
+# Expose a Keep Awake switch backed by systemd-logind Inhibit().
+sleep_inhibitor = true
+
+[backends.hardware]
+enable = true
+# Set backlight = false if backend-launcher exposes the panel as a unified light.
+backlight = true
+cpu_governor = true
+cpu_epp = true
+# Writing scaling_min_freq/scaling_max_freq requires write access to cpufreq.
+cpu_freq = false
+psi = true
+fans = true
+gpu = true
+nvme_temp = true
+
+[backends.audio]
+# Privacy sensors (webcam_in_use via /proc/*/fd + PipeWire, microphone_in_use),
+# PipeWire/PulseAudio controls (wpctl/pactl), and native D-Bus MPRIS media control.
+enable = true
+privacy = true
+controls = true
+mpris = true
+
+[backends.wayland]
+# Auto-detects Hyprland, Sway or GNOME (does not conflict with niri or KDE).
+enable = true
+
+[backends.systemd]
+# Native D-Bus org.freedesktop.systemd1 unit health, failed count and failure events.
+enable = true
+watch_units = []
+
+[backends.network]
+# /proc/net/dev RX/TX rates, primary IPv4, NetworkManager Wi-Fi and BlueZ devices.
+enable = true
+interfaces = []
+wifi = true
+bluetooth = true
+
+[backends.containers]
+# Pure-Rust Docker/Podman Unix socket telemetry. Set control_containers = true
+# to allow start/stop switches for discovered containers (off by default).
+enable = true
+# socket = "/var/run/docker.sock"
+control_containers = false
+
+[backends.updates]
+# Native HA update entity for NixOS generations / OS version + reboot_required.
+enable = true
 
 [backends.niri]
 # Only takes effect inside a running niri session (detected automatically);

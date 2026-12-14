@@ -1,3 +1,5 @@
+use ha_agent_backend_audio::AudioBackend;
+use ha_agent_backend_containers::ContainersBackend;
 use ha_agent_backend_gamescope::GamescopeBackend;
 use ha_agent_backend_generic::GenericBackend;
 use ha_agent_backend_hardware::HardwareBackend;
@@ -5,8 +7,12 @@ use ha_agent_backend_headscale::HeadscaleBackend;
 use ha_agent_backend_kde::KdeBackend;
 use ha_agent_backend_launcher::{LauncherBackend, LauncherProfile, UnitScope};
 use ha_agent_backend_lutris::LutrisBackend;
+use ha_agent_backend_network::NetworkBackend;
 use ha_agent_backend_niri::NiriBackend;
 use ha_agent_backend_syncthing::SyncthingBackend;
+use ha_agent_backend_systemd::SystemdBackend;
+use ha_agent_backend_updates::UpdatesBackend;
+use ha_agent_backend_wayland::WaylandBackend;
 use ha_agent_backend_zfs::ZfsBackend;
 use ha_agent_core::config::LauncherScope;
 use ha_agent_core::traits::{CommandBackend, SensorBackend};
@@ -129,10 +135,12 @@ async fn build_backends(
         let (mut s, mut c) = (0, 0);
         if enabled && detected {
             let backend = Arc::new(HardwareBackend::new(config.backends.hardware.clone()));
-            s = backend.sensors().len();
-            c = backend.commands().len();
-            sensor_backends.push(Box::new(backend.clone()));
-            command_backends.push(Box::new(backend));
+            if !backend.is_empty() {
+                s = backend.sensors().len();
+                c = backend.commands().len();
+                sensor_backends.push(Box::new(backend.clone()));
+                command_backends.push(Box::new(backend));
+            }
         }
         report.push(BackendInfo {
             name: "hardware",
@@ -188,7 +196,7 @@ async fn build_backends(
         let detected = ZfsBackend::detect();
         let mut s = 0;
         if enabled && detected {
-            let backend = ZfsBackend::new(config.backends.zfs.pools.clone());
+            let backend = ZfsBackend::new_async(config.backends.zfs.pools.clone()).await;
             s = backend.sensors().len();
             sensor_backends.push(Box::new(backend));
         }
@@ -326,6 +334,139 @@ async fn build_backends(
             detected,
             sensors: s,
             commands: c,
+        });
+    }
+
+    {
+        let enabled = config.backends.audio.enable;
+        let detected = AudioBackend::detect();
+        let (mut s, mut c) = (0, 0);
+        if enabled && detected {
+            let backend = Arc::new(AudioBackend::new(config.backends.audio.clone()).await);
+            s = backend.sensors().len();
+            c = backend.commands().len();
+            if s > 0 {
+                sensor_backends.push(Box::new(backend.clone()));
+            }
+            if c > 0 {
+                command_backends.push(Box::new(backend));
+            }
+        }
+        report.push(BackendInfo {
+            name: "audio",
+            enabled,
+            detected,
+            sensors: s,
+            commands: c,
+        });
+    }
+
+    {
+        let enabled = config.backends.wayland.enable;
+        let detected = WaylandBackend::detect();
+        let mut s = 0;
+        if enabled && detected {
+            let backend = WaylandBackend::new(config.backends.wayland.clone()).await;
+            s = backend.sensors().len();
+            if s > 0 {
+                sensor_backends.push(Box::new(backend));
+            }
+        }
+        report.push(BackendInfo {
+            name: "wayland",
+            enabled,
+            detected,
+            sensors: s,
+            commands: 0,
+        });
+    }
+
+    {
+        let enabled = config.backends.systemd.enable;
+        let detected = SystemdBackend::detect().await;
+        let mut s = 0;
+        if enabled && detected {
+            match SystemdBackend::new(config.backends.systemd.clone()).await {
+                Ok(backend) => {
+                    s = backend.sensors().len();
+                    sensor_backends.push(Box::new(backend));
+                }
+                Err(e) => tracing::warn!("systemd backend init failed: {e}"),
+            }
+        }
+        report.push(BackendInfo {
+            name: "systemd",
+            enabled,
+            detected,
+            sensors: s,
+            commands: 0,
+        });
+    }
+
+    {
+        let enabled = config.backends.network.enable;
+        let detected = NetworkBackend::detect();
+        let mut s = 0;
+        if enabled && detected {
+            let backend = NetworkBackend::new(config.backends.network.clone()).await;
+            s = backend.sensors().len();
+            if s > 0 {
+                sensor_backends.push(Box::new(backend));
+            }
+        }
+        report.push(BackendInfo {
+            name: "network",
+            enabled,
+            detected,
+            sensors: s,
+            commands: 0,
+        });
+    }
+
+    {
+        let enabled = config.backends.containers.enable;
+        let detected = ContainersBackend::detect(&config.backends.containers);
+        let (mut s, mut c) = (0, 0);
+        if enabled && detected {
+            match ContainersBackend::new(config.backends.containers.clone()).await {
+                Ok(backend) => {
+                    let backend = Arc::new(backend);
+                    s = backend.sensors().len();
+                    c = backend.commands().len();
+                    sensor_backends.push(Box::new(backend.clone()));
+                    if c > 0 {
+                        command_backends.push(Box::new(backend));
+                    }
+                }
+                Err(e) => tracing::warn!("containers backend init failed: {e}"),
+            }
+        }
+        report.push(BackendInfo {
+            name: "containers",
+            enabled,
+            detected,
+            sensors: s,
+            commands: c,
+        });
+    }
+
+    {
+        let enabled = config.backends.updates.enable;
+        let detected = UpdatesBackend::detect();
+        let mut s = 0;
+        if enabled && detected {
+            let backend = UpdatesBackend::new(config.backends.updates.clone());
+            s = backend.sensors().len();
+            if s > 0 {
+                sensor_backends.push(Box::new(backend));
+            }
+        }
+        report.push(BackendInfo {
+            name: "updates",
+            enabled,
+            detected,
+            sensors: s,
+            commands: 0,
         });
     }
 

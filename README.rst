@@ -98,6 +98,14 @@ its config at, in order: the path given as the first CLI argument, the
 ``HA_LINUX_AGENT_CONFIG`` env var, ``$XDG_CONFIG_HOME/ha-linux-agent/config.toml``,
 ``~/.config/ha-linux-agent/config.toml``, then ``/etc/ha-linux-agent/config.toml``.
 
+The agent also ships diagnostic and lifecycle subcommands:
+
+- ``ha-linux-agent check [config.toml]`` validates configuration, password file access and TLS CA configuration.
+- ``ha-linux-agent list-backends [config.toml]`` lists every compiled backend, whether it auto-detected on this host, and its sensor and command counts.
+- ``ha-linux-agent dump-discovery [config.toml]`` prints the single-device Home Assistant MQTT discovery JSON payload without connecting to a broker.
+- ``ha-linux-agent doctor [config.toml]`` probes MQTT TCP reachability, system and session D-Bus services, ``org.freedesktop.Notifications`` ownership, backlight and cpufreq permissions, Wayland environment variables and container sockets.
+- ``ha-linux-agent --decommission [config.toml]`` clears all retained MQTT topics owned by this host.
+
 |
 
 Security
@@ -120,35 +128,79 @@ Security
 How it works
 ------------
 
-The agent connects to your existing MQTT broker, publishes `HA MQTT
-discovery <https://www.home-assistant.io/integrations/mqtt/#mqtt-discovery>`__
-configs for each enabled sensor/command, then polls sensors on an interval
-and publishes their values to one shared state topic per device. Home
-Assistant picks the entities up automatically — no YAML required on the HA
-side.
+The agent connects to your existing MQTT broker, publishes one retained `HA MQTT
+device discovery <https://www.home-assistant.io/integrations/mqtt/#device-discovery-payload>`__
+payload (``<discovery_prefix>/device/<device_id>/config``) containing all
+entities under ``components``, then publishes sensor values to one shared state
+topic per device. Home Assistant picks the entities up automatically without
+YAML on the server side.
 
-**The connection lifecycle is driven from ConnAck** (the broker's connect
-acknowledgement), not from startup: on every connect — first or reconnect —
-the agent re-issues its command-topic subscriptions, re-asserts retained
-``online`` availability, and publishes a fresh state payload immediately.
-rumqttc reconnects automatically but never re-subscribes on its own, so a
-lifecycle keyed to startup goes permanently deaf after the first broker
-restart. The agent also subscribes to ``homeassistant/status`` and re-publishes
-discovery when Home Assistant announces its own restart (after a
-configurable per-host jitter, HA's own IO-spike recommendation). Commands
-run on isolated tasks with a 5-second bound; each backend poll is isolated
-the same way, so one hung backend (a wedged Syncthing daemon, say) skips its
-tick instead of freezing every sensor on the host. On SIGTERM the agent
-publishes retained ``offline`` and disconnects cleanly; on MQTT errors it
-backs off exponentially (1→60 s, ±20 % jitter) so a broker restart cannot
-synchronise a fleet into a reconnect stampede.
+Connection lifecycle is driven from ConnAck: on every connect, the agent
+re-issues command subscriptions, re-asserts retained ``online`` availability,
+and publishes a fresh state snapshot. It subscribes to ``homeassistant/status``
+to re-announce discovery after a Home Assistant restart (with configurable
+per-host jitter) and re-asserts discovery periodically
+(``mqtt.reassert_interval_secs``, default 300 s) so broker restarts with empty
+retained stores self-heal. Unchanged snapshots are suppressed by default
+(``mqtt.change_only = true``) with a bounded heartbeat so Home Assistant's
+recorder stays lean while ``expire_after`` never trips. Backends can also push
+updates and Home Assistant ``event`` payloads immediately via D-Bus signals and
+compositor IPC sockets instead of waiting for the poll tick. On ``NotAuthorized``
+or ``SIGHUP``, the agent re-reads ``mqtt.password_file`` and reconnects with
+fresh credentials. On ``SIGTERM`` it publishes retained ``offline`` and
+disconnects cleanly; on connection errors it backs off exponentially
+(1 to 60 s with 20 % jitter).
 
-``ha-linux-agent --decommission`` publishes zero-length retained payloads to
-every topic the agent owns (state and availability first, discovery configs
-last) — Home Assistant's official entity-removal semantic, for uninstall or
-device retirement. The agent also persists its announced entity list to
-``<state_dir>/last-discovery.json`` and clears removed topics opportunistically
-on the next start, so disabled backends never leave stale entities behind.
+|
+
+Comparison with other agents
+----------------------------
+
+.. list-table::
+   :header-rows: 1
+
+   * - Agent
+     - Runtime
+     - Protocol
+     - Wayland and desktop
+     - Server and kiosk
+     - Security model
+   * - |i-check-l| |i-check-d| **ha-linux-agent**
+     - Single Rust binary
+     - Single-device MQTT discovery, native ``notify``, ``event``, ``update``
+     - Niri, KDE, Hyprland, Sway, GNOME, PipeWire + V4L2 privacy, native D-Bus MPRIS, ``login1`` push events
+     - Systemd D-Bus, ZFS, Docker/Podman socket, PSI, hwmon/GPU/NVMe, NixOS updates, backlight ``light``
+     - Fixed allowlists only; no arbitrary shell execution; TLS CA required
+   * - |i-pulse-l| |i-pulse-d| LNXlink
+     - Python + C bindings
+     - Per-entity MQTT discovery
+     - X11-centric; patchy Wayland hotkeys and screen power
+     - Polling modules; no native ZFS, PSI or NixOS updates
+     - Optional arbitrary ``bash`` command execution
+   * - |i-pulse-l| |i-pulse-d| Go Hass Agent
+     - Go binary
+     - Hybrid ``mobile_app`` + MQTT
+     - Portal-dependent; misses direct V4L2 webcams; no MPRIS controls
+     - Basic procfs metrics; no ZFS, Docker or kiosk backlight light
+     - Local custom scripts and D-Bus rules
+   * - |i-pulse-l| |i-pulse-d| System Bridge
+     - Multi-process daemon
+     - WebSocket / REST API
+     - Breaks under Wayland and PipeWire; sleep reconnect issues
+     - General metrics; heavier memory footprint
+     - Local API token with command execution
+   * - |i-pulse-l| |i-pulse-d| linux2mqtt
+     - Python (split across 3 daemons)
+     - Per-entity MQTT discovery
+     - Headless only
+     - Separate daemons for host, Docker and systemd; read-only
+     - Read-only telemetry
+   * - |i-pulse-l| |i-pulse-d| HASS.Agent
+     - .NET (Windows only)
+     - MQTT + custom HACS integration
+     - Windows desktop only
+     - Windows only
+     - Custom shell and PowerShell commands
 
 |
 
@@ -199,14 +251,34 @@ Built in:
   gaming mode stops the dashboard kiosk automatically"). Config-driven, no
   auto-detection — see its entity table below and ``ROADMAP.md``'s "Layer 1 —
   session switch" for the design.
-- **backend-hardware** (``crates/backend-hardware``) — CPU temperature,
-  backlight brightness (sensor + settable number), CPU governor and energy
-  performance preference (sensors + selects) via sysfs. Enabled by default;
-  each sensor appears only when the backing sysfs node exists. Writes need
-  permission on the sysfs nodes — see the udev note in the NixOS module
-  (backlight brightness only; ``bl_power`` is deliberately never touched — on
-  the TCxWave kiosks that node cuts power to a rail the touch digitiser
-  shares).
+- **backend-hardware** (``crates/backend-hardware``): CPU temperature,
+  backlight brightness, CPU governor, energy performance preference, CPU
+  min/max frequency controls, Linux PSI stall pressure
+  (``/proc/pressure/{cpu,memory,io}``), hwmon fan speeds, AMD/Intel DRM GPU
+  utilisation/temperature/power, and NVMe temperatures via sysfs and procfs.
+  Backlight writes touch ``brightness`` only and never ``bl_power``.
+- **backend-audio** (``crates/backend-audio``): ``webcam_in_use`` (hybrid
+  ``/proc/*/fd`` ``/dev/video*`` scan and PipeWire detection),
+  ``microphone_in_use``, PipeWire/PulseAudio volume, mute and default output
+  controls via ``wpctl``/``pactl``, and native D-Bus MPRIS media state and
+  playback controls.
+- **backend-wayland** (``crates/backend-wayland``): auto-detects Hyprland
+  (native Unix socket IPC with push events), Sway (native ``i3-ipc`` binary
+  framing), or GNOME (``ScreenSaver`` and ``Mutter.IdleMonitor`` D-Bus)
+  without conflicting with ``backend-niri`` or ``backend-kde``.
+- **backend-systemd** (``crates/backend-systemd``): native D-Bus
+  ``org.freedesktop.systemd1`` system state, failed unit count and names,
+  configurable watched unit binary sensors, and push ``systemd_event`` alerts
+  on unit failures or state transitions.
+- **backend-network** (``crates/backend-network``): ``/proc/net/dev`` RX/TX
+  data rates, primary IPv4 address, NetworkManager Wi-Fi SSID and signal
+  strength, and BlueZ connected devices with ``org.bluez.Battery1`` levels.
+- **backend-containers** (``crates/backend-containers``): pure-Rust HTTP/1.1
+  over Docker or Podman Unix sockets for running, total and unhealthy
+  container telemetry plus opt-in allowlisted container switches.
+- **backend-updates** (``crates/backend-updates``): native Home Assistant
+  ``update`` entity for NixOS generations or OS version plus a
+  ``reboot_required`` binary sensor.
 
 |
 
@@ -226,10 +298,12 @@ config):
 
    * - Purpose
      - Topic
-   * - |i-send-l| |i-send-d| Discovery config (one per entity)
-     - ``<discovery_prefix>/<component>/<device_id>_<entity_id>/config`` (default prefix ``homeassistant``)
+   * - |i-send-l| |i-send-d| Device discovery config (one per host)
+     - ``<discovery_prefix>/device/<device_id>/config`` (default prefix ``homeassistant``)
    * - |i-send-l| |i-send-d| Shared sensor state
-     - ``ha-linux-agent/<device_id>/state`` — one retained JSON payload, e.g. ``{"cpu_usage": 12.3, "idle": "OFF", ...}``; each sensor's discovery config points at this topic with a ``value_template`` that pulls out its own key
+     - ``ha-linux-agent/<device_id>/state`` — one retained JSON payload, e.g. ``{"cpu_usage": 12.3, "idle": "OFF", ...}``; each sensor's discovery config points at this topic with a ``value_json.get(...)`` template
+   * - |i-send-l| |i-send-d| Events and updates
+     - ``ha-linux-agent/<device_id>/event/<event_id>`` (momentary HA ``event`` payloads) and ``ha-linux-agent/<device_id>/update/<update_id>`` (retained HA ``update`` JSON)
    * - |i-send-l| |i-send-d| Availability (LWT)
      - ``ha-linux-agent/<device_id>/availability`` — ``online`` while connected, ``offline`` if the agent dies without disconnecting cleanly
    * - |i-send-l| |i-send-d| Command (one per button/switch)

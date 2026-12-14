@@ -394,6 +394,7 @@ mod tests {
             backlight: true,
             cpu_governor: true,
             cpu_epp: true,
+            ..Default::default()
         }
     }
 

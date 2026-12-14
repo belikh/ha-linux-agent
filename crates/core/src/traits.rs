@@ -1,10 +1,36 @@
 use crate::model::{CommandDescriptor, SensorDescriptor, SensorState};
 use async_trait::async_trait;
 
+/// Push events emitted asynchronously by backends via `SensorBackend::subscribe`.
+#[derive(Debug, Clone)]
+pub enum AgentEvent {
+    /// Incremental sensor/state key updates to merge into the shared state
+    /// snapshot and publish immediately.
+    StateUpdate(Vec<SensorState>),
+    /// One-shot Home Assistant MQTT `event` entity payload (published
+    /// non-retained QoS 1 to the entity's dedicated event topic).
+    HaEvent {
+        id: String,
+        event_type: String,
+        attributes: serde_json::Map<String, serde_json::Value>,
+    },
+    /// Home Assistant MQTT `update` entity payload (published retained QoS 1
+    /// to the entity's dedicated update topic).
+    UpdateState {
+        id: String,
+        payload: serde_json::Value,
+    },
+    /// Request a clean MQTT reconnect and discovery/availability re-assert
+    /// (for example after a network interface change or resume from suspend).
+    ReconnectMqtt,
+}
+
+pub type EventSender = tokio::sync::mpsc::Sender<AgentEvent>;
+
 /// A pluggable source of read-only state, published to HA as sensors /
-/// binary_sensors. Implement this in a `backend-<name>` crate to add support
-/// for a new desktop environment, init system, or subsystem — see the
-/// workspace README for the full guide.
+/// binary_sensors / events / updates. Implement this in a `backend-<name>`
+/// crate to add support for a new desktop environment, init system, or
+/// subsystem — see the workspace README for the full guide.
 #[async_trait]
 pub trait SensorBackend: Send + Sync {
     /// Short, stable identifier for this backend (used in logs only).
@@ -19,9 +45,14 @@ pub trait SensorBackend: Send + Sync {
     /// is fine (e.g. a sensor temporarily unavailable) — HA just won't see
     /// an update for that entity this tick.
     async fn poll(&self) -> Vec<SensorState>;
+
+    /// Optional long-running event listener for push-based backends (D-Bus
+    /// signals, udev, socket streams). Backends that only poll can leave this
+    /// default no-op implementation.
+    async fn subscribe(&self, _tx: EventSender) {}
 }
 
-/// A pluggable sink for HA-initiated actions (buttons/switches).
+/// A pluggable sink for HA-initiated actions (buttons/switches/locks/etc.).
 #[async_trait]
 pub trait CommandBackend: Send + Sync {
     fn id(&self) -> &str;
@@ -49,6 +80,10 @@ impl<T: SensorBackend + ?Sized> SensorBackend for std::sync::Arc<T> {
 
     async fn poll(&self) -> Vec<SensorState> {
         (**self).poll().await
+    }
+
+    async fn subscribe(&self, tx: EventSender) {
+        (**self).subscribe(tx).await
     }
 }
 

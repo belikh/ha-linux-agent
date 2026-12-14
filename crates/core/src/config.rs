@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn default_device_id() -> String {
     hostname()
@@ -33,7 +33,20 @@ fn default_discovery_jitter() -> u64 {
     30
 }
 
+/// How often the agent re-publishes its retained discovery config and
+/// availability topic while connected. Recovers from a broker that restarted
+/// with an empty retained store while the agent's connection stayed up or
+/// reconnected cleanly.
+fn default_reassert_interval() -> u64 {
+    300
+}
+
 fn default_state_dir() -> String {
+    if let Ok(sd) = std::env::var("STATE_DIRECTORY") {
+        if let Some(first) = sd.split(':').find(|s| !s.is_empty()) {
+            return first.to_string();
+        }
+    }
     "/var/lib/ha-linux-agent".to_string()
 }
 
@@ -48,8 +61,8 @@ pub struct Config {
     pub mqtt: MqttConfig,
     #[serde(default)]
     pub backends: BackendsConfig,
-    /// Directory for the agent's persisted state (last-discovery.json —
-    /// the opportunistic-decommission manifest). The NixOS module's
+    /// Directory for the agent's persisted state (`last-discovery.json` and
+    /// the once-per-install `discovery-migration` marker). The NixOS module's
     /// `StateDirectory=` provides this; tests point it at a tempdir.
     #[serde(default = "default_state_dir")]
     pub state_dir: String,
@@ -62,6 +75,26 @@ impl Config {
         let cfg: Config = toml::from_str(&raw)
             .map_err(|e| anyhow::anyhow!("parsing config {}: {e}", path.display()))?;
         Ok(cfg)
+    }
+
+    /// Resolve the state directory path, falling back to `STATE_DIRECTORY`,
+    /// `XDG_STATE_HOME`, or `~/.local/state/ha-linux-agent` if `state_dir` is
+    /// empty.
+    pub fn resolve_state_dir(&self) -> Option<PathBuf> {
+        if !self.state_dir.is_empty() {
+            return Some(PathBuf::from(&self.state_dir));
+        }
+        if let Ok(sd) = std::env::var("STATE_DIRECTORY") {
+            if let Some(first) = sd.split(':').find(|s| !s.is_empty()) {
+                return Some(PathBuf::from(first));
+            }
+        }
+        if let Some(xdg) = std::env::var_os("XDG_STATE_HOME") {
+            if !xdg.is_empty() {
+                return Some(PathBuf::from(xdg).join("ha-linux-agent"));
+            }
+        }
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state/ha-linux-agent"))
     }
 }
 
@@ -116,6 +149,22 @@ pub struct MqttConfig {
     /// max_jitter).
     #[serde(default = "default_discovery_jitter")]
     pub discovery_jitter_secs: u64,
+    /// Periodic discovery + availability re-assert interval in seconds. Set
+    /// to 0 to disable (not recommended — it is the only recovery path for a
+    /// broker that lost its retained store while the agent stayed connected).
+    #[serde(default = "default_reassert_interval")]
+    pub reassert_interval_secs: u64,
+    /// Suppress redundant state publishes when the serialised state payload
+    /// is identical to the previous publish (reduces Home Assistant recorder
+    /// write amplification). A periodic heartbeat still fires before
+    /// `expire_after / 2` so sensors never expire.
+    #[serde(default = "default_true")]
+    pub change_only: bool,
+    /// Maximum seconds between state publishes when `change_only = true` and
+    /// values have not changed. Automatically clamped strictly below
+    /// `expire_after / 2` so HA's `expire_after` never fires falsely.
+    #[serde(default)]
+    pub heartbeat_interval_secs: Option<u64>,
 }
 
 impl MqttConfig {
@@ -151,6 +200,18 @@ pub struct BackendsConfig {
     pub launcher: LauncherBackendConfig,
     #[serde(default)]
     pub hardware: HardwareBackendConfig,
+    #[serde(default)]
+    pub audio: AudioBackendConfig,
+    #[serde(default)]
+    pub wayland: WaylandBackendConfig,
+    #[serde(default)]
+    pub systemd: SystemdBackendConfig,
+    #[serde(default)]
+    pub network: NetworkBackendConfig,
+    #[serde(default)]
+    pub containers: ContainersBackendConfig,
+    #[serde(default)]
+    pub updates: UpdatesBackendConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -159,19 +220,33 @@ pub struct HardwareBackendConfig {
     pub enable: bool,
     #[serde(default)]
     pub backlight_device: Option<String>,
-    /// Whether to expose the plain `backlight_brightness` sensor+number pair
-    /// at all. Default true for backward compatibility, but set this false
+    /// Whether to expose the plain `backlight_brightness` number control at
+    /// all. Default true for backward compatibility, but set this false
     /// wherever a `backend-launcher` profile already exposes the same
-    /// backlight as a unified `light` (brightness + on/off) — otherwise the
-    /// same physical backlight gets TWO independent, overlapping HA
-    /// controls (confirmed live on amalthea 2026-07-25: io still saw a
-    /// separate brightness slider alongside the new light).
+    /// backlight as a unified `light` (brightness + on/off).
     #[serde(default = "default_true")]
     pub backlight: bool,
     #[serde(default = "default_true")]
     pub cpu_governor: bool,
     #[serde(default = "default_true")]
     pub cpu_epp: bool,
+    /// Writing `scaling_min_freq`/`scaling_max_freq` needs root, like the
+    /// governor/EPP writes — default off so a non-root install doesn't
+    /// silently publish controls that always no-op.
+    #[serde(default)]
+    pub cpu_freq: bool,
+    /// Linux Pressure Stall Information (`/proc/pressure/{cpu,memory,io}`).
+    #[serde(default = "default_true")]
+    pub psi: bool,
+    /// Fan RPM sensors via hwmon.
+    #[serde(default = "default_true")]
+    pub fans: bool,
+    /// GPU utilisation/temperature/power sensors (DRM / amdgpu / nvidia).
+    #[serde(default = "default_true")]
+    pub gpu: bool,
+    /// NVMe composite temperature sensors via hwmon.
+    #[serde(default = "default_true")]
+    pub nvme_temp: bool,
 }
 
 impl Default for HardwareBackendConfig {
@@ -182,6 +257,11 @@ impl Default for HardwareBackendConfig {
             backlight: true,
             cpu_governor: true,
             cpu_epp: true,
+            cpu_freq: false,
+            psi: true,
+            fans: true,
+            gpu: true,
+            nvme_temp: true,
         }
     }
 }
@@ -195,6 +275,15 @@ pub struct GenericBackendConfig {
     pub disks: Vec<String>,
     #[serde(default = "default_true")]
     pub notifications: bool,
+    /// Opt-in destructive power actions (reboot, poweroff, hibernate).
+    #[serde(default)]
+    pub power_actions: bool,
+    /// Expose `power-profiles-daemon` profile selector.
+    #[serde(default = "default_true")]
+    pub power_profiles: bool,
+    /// Expose logind sleep inhibitor switch.
+    #[serde(default = "default_true")]
+    pub sleep_inhibitor: bool,
 }
 
 impl Default for GenericBackendConfig {
@@ -203,7 +292,124 @@ impl Default for GenericBackendConfig {
             enable: true,
             disks: Vec::new(),
             notifications: true,
+            power_actions: false,
+            power_profiles: true,
+            sleep_inhibitor: true,
         }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AudioBackendConfig {
+    #[serde(default = "default_true")]
+    pub enable: bool,
+    /// Privacy indicators (microphone/camera active binary sensors).
+    #[serde(default = "default_true")]
+    pub privacy: bool,
+    /// Volume and mute controls via PipeWire/PulseAudio.
+    #[serde(default = "default_true")]
+    pub controls: bool,
+    /// MPRIS media player state and playback controls.
+    #[serde(default = "default_true")]
+    pub mpris: bool,
+}
+
+impl Default for AudioBackendConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            privacy: true,
+            controls: true,
+            mpris: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct WaylandBackendConfig {
+    #[serde(default = "default_true")]
+    pub enable: bool,
+}
+
+impl Default for WaylandBackendConfig {
+    fn default() -> Self {
+        Self { enable: true }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SystemdBackendConfig {
+    #[serde(default = "default_true")]
+    pub enable: bool,
+    /// Specific systemd units to track individually.
+    #[serde(default)]
+    pub watch_units: Vec<String>,
+}
+
+impl Default for SystemdBackendConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            watch_units: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NetworkBackendConfig {
+    #[serde(default = "default_true")]
+    pub enable: bool,
+    /// Specific network interfaces to monitor; empty = auto-detect primary.
+    #[serde(default)]
+    pub interfaces: Vec<String>,
+    #[serde(default = "default_true")]
+    pub bluetooth: bool,
+    #[serde(default = "default_true")]
+    pub wifi: bool,
+}
+
+impl Default for NetworkBackendConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            interfaces: Vec::new(),
+            bluetooth: true,
+            wifi: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ContainersBackendConfig {
+    #[serde(default = "default_true")]
+    pub enable: bool,
+    /// Optional explicit Docker/Podman socket path.
+    #[serde(default)]
+    pub socket: Option<String>,
+    /// Opt-in start/stop/restart switches for discovered containers.
+    #[serde(default)]
+    pub control_containers: bool,
+}
+
+impl Default for ContainersBackendConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            socket: None,
+            control_containers: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdatesBackendConfig {
+    #[serde(default = "default_true")]
+    pub enable: bool,
+}
+
+impl Default for UpdatesBackendConfig {
+    fn default() -> Self {
+        Self { enable: true }
     }
 }
 
@@ -348,6 +554,8 @@ pub struct LauncherProfileConfig {
     pub group: Option<String>,
     #[serde(default)]
     pub icon: Option<String>,
+    /// Set to expose this profile as a dimmable HA `light` instead of a
+    /// plain `switch`.
     #[serde(default)]
     pub backlight: Option<String>,
 }
@@ -359,4 +567,62 @@ pub struct LauncherBackendConfig {
     /// checks for.
     #[serde(default)]
     pub apps: Vec<LauncherProfileConfig>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal(extra: &str) -> Config {
+        toml::from_str(&format!("[mqtt]\nhost = \"127.0.0.1\"\n{extra}")).unwrap()
+    }
+
+    #[test]
+    fn new_reliability_and_wave2_keys_have_defaults_and_are_optional() {
+        let cfg = minimal("");
+        assert_eq!(cfg.mqtt.reassert_interval_secs, 300);
+        assert_eq!(cfg.mqtt.poll_interval_secs, 30);
+        assert_eq!(cfg.mqtt.discovery_jitter_secs, 30);
+        assert!(cfg.mqtt.change_only);
+        assert_eq!(cfg.mqtt.heartbeat_interval_secs, None);
+
+        assert!(!cfg.backends.generic.power_actions);
+        assert!(cfg.backends.generic.power_profiles);
+        assert!(cfg.backends.generic.sleep_inhibitor);
+
+        assert!(!cfg.backends.hardware.cpu_freq);
+        assert!(cfg.backends.hardware.psi);
+        assert!(cfg.backends.hardware.fans);
+        assert!(cfg.backends.hardware.gpu);
+        assert!(cfg.backends.hardware.nvme_temp);
+
+        assert!(cfg.backends.audio.enable);
+        assert!(cfg.backends.audio.privacy);
+        assert!(cfg.backends.audio.controls);
+        assert!(cfg.backends.audio.mpris);
+        assert!(cfg.backends.wayland.enable);
+        assert!(cfg.backends.systemd.enable);
+        assert!(cfg.backends.systemd.watch_units.is_empty());
+        assert!(cfg.backends.network.enable);
+        assert!(cfg.backends.network.bluetooth);
+        assert!(cfg.backends.network.wifi);
+        assert!(cfg.backends.containers.enable);
+        assert!(!cfg.backends.containers.control_containers);
+        assert!(cfg.backends.updates.enable);
+
+        let cfg = minimal("reassert_interval_secs = 0\nchange_only = false\n");
+        assert_eq!(cfg.mqtt.reassert_interval_secs, 0);
+        assert!(!cfg.mqtt.change_only);
+    }
+
+    #[test]
+    fn explicit_state_dir_wins() {
+        let cfg: Config =
+            toml::from_str("state_dir = \"/var/lib/ha-linux-agent\"\n[mqtt]\nhost = \"h\"\n")
+                .unwrap();
+        assert_eq!(
+            cfg.resolve_state_dir(),
+            Some(PathBuf::from("/var/lib/ha-linux-agent"))
+        );
+    }
 }

@@ -19,8 +19,9 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/belikh/ha-linux-agent"
-description = "A pluggable Home Assistant companion daemon for Linux desktops and servers"
+
+[workspace.metadata.crane]
+name = "ha-linux-agent"
 
 [workspace.dependencies]
 ha-agent-core = { path = "crates/core" }

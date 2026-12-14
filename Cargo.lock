@@ -670,9 +670,11 @@ dependencies = [
  "ha-agent-backend-syncthing",
  "ha-agent-backend-zfs",
  "ha-agent-core",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zbus",
 ]
 
 [[package]]

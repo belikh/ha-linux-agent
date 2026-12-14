@@ -514,6 +514,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ha-agent-backend-audio"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "ha-agent-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "zbus",
+]
+
+[[package]]
 name = "ha-agent-backend-gamescope"
 version = "0.1.0"
 dependencies = [
@@ -638,6 +653,20 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "ha-agent-backend-wayland"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "ha-agent-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "zbus",
 ]
 
 [[package]]

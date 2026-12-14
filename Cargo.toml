@@ -13,6 +13,8 @@ members = [
     "crates/backend-gamescope",
     "crates/backend-hardware",
     "crates/backend-updates",
+    "crates/backend-audio",
+    "crates/backend-wayland",
     "crates/agentd",
 ]
 
@@ -37,6 +39,8 @@ ha-agent-backend-lutris = { path = "crates/backend-lutris" }
 ha-agent-backend-gamescope = { path = "crates/backend-gamescope" }
 ha-agent-backend-hardware = { path = "crates/backend-hardware" }
 ha-agent-backend-updates = { path = "crates/backend-updates" }
+ha-agent-backend-audio = { path = "crates/backend-audio" }
+ha-agent-backend-wayland = { path = "crates/backend-wayland" }
 
 anyhow = "1"
 async-trait = "0.1"

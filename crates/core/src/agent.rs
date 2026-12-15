@@ -862,6 +862,11 @@ fn build_mqtt_options(
     let mut opts = MqttOptions::new(client_id, config.mqtt.host.clone(), config.mqtt.port);
     opts.set_keep_alive(Duration::from_secs(30));
     opts.set_clean_session(true);
+    // rumqttc's default max packet size is 10 KiB. A single device-discovery
+    // payload (all entities in one retained message) exceeds it once a host
+    // enables several backends — e.g. RAPL PL1/PL2 power-limit numbers — which
+    // left kiosks unable to publish discovery and stuck reconnecting.
+    opts.set_max_packet_size(1024 * 1024, 1024 * 1024);
     if let Some(user) = &config.mqtt.username {
         opts.set_credentials(user, password.unwrap_or_default());
     }

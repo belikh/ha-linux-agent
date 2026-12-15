@@ -684,6 +684,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ha-agent-backend-tcxwave"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "ha-agent-core",
+ "libc",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ha-agent-backend-updates"
 version = "0.1.0"
 dependencies = [
@@ -754,6 +768,7 @@ dependencies = [
  "ha-agent-backend-niri",
  "ha-agent-backend-syncthing",
  "ha-agent-backend-systemd",
+ "ha-agent-backend-tcxwave",
  "ha-agent-backend-updates",
  "ha-agent-backend-wayland",
  "ha-agent-backend-zfs",

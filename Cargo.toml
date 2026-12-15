@@ -12,6 +12,7 @@ members = [
     "crates/backend-lutris",
     "crates/backend-gamescope",
     "crates/backend-hardware",
+    "crates/backend-tcxwave",
     "crates/backend-updates",
     "crates/backend-audio",
     "crates/backend-wayland",
@@ -41,6 +42,7 @@ ha-agent-backend-launcher = { path = "crates/backend-launcher" }
 ha-agent-backend-lutris = { path = "crates/backend-lutris" }
 ha-agent-backend-gamescope = { path = "crates/backend-gamescope" }
 ha-agent-backend-hardware = { path = "crates/backend-hardware" }
+ha-agent-backend-tcxwave = { path = "crates/backend-tcxwave" }
 ha-agent-backend-updates = { path = "crates/backend-updates" }
 ha-agent-backend-audio = { path = "crates/backend-audio" }
 ha-agent-backend-wayland = { path = "crates/backend-wayland" }
@@ -60,6 +62,7 @@ tempfile = "3"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zbus = { version = "4", default-features = false, features = ["tokio"] }
 sysinfo = "0.32"
+libc = "0.2"
 
 [profile.release]
 lto = true

@@ -5,6 +5,8 @@ use ha_agent_core::{CommandBackend, SensorBackend};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Instant;
 use tracing::{info, warn};
 
 const GPU_HWMON_DRIVERS: &[&str] = &["amdgpu", "i915", "xe"];
@@ -38,6 +40,16 @@ struct PsiSensor {
     path: PathBuf,
 }
 
+#[derive(Debug, Clone)]
+struct RaplDomain {
+    energy_path: Option<PathBuf>,
+    max_energy_range_uj: Option<u64>,
+    pl1_path: Option<PathBuf>,
+    pl2_path: Option<PathBuf>,
+    pl1_max_w: f64,
+    pl2_max_w: f64,
+}
+
 pub struct HardwareBackend {
     config: HardwareBackendConfig,
     /// Root of the sysfs tree this backend reads — `/sys` in production,
@@ -55,6 +67,8 @@ pub struct HardwareBackend {
     fan_sensors: Vec<FanSensor>,
     gpu_cards: Vec<GpuCard>,
     nvme_temps: Vec<NvmeTempSensor>,
+    rapl: Option<RaplDomain>,
+    rapl_prev: Mutex<Option<(u64, Instant)>>,
 }
 
 impl HardwareBackend {
@@ -93,7 +107,10 @@ impl HardwareBackend {
         if !discover_gpus(sysfs).is_empty() {
             return true;
         }
-        !discover_nvme_temps(sysfs).is_empty()
+        if !discover_nvme_temps(sysfs).is_empty() {
+            return true;
+        }
+        discover_rapl(sysfs).is_some()
     }
 
     pub fn new(config: HardwareBackendConfig) -> Self {
@@ -215,6 +232,16 @@ impl HardwareBackend {
             Vec::new()
         };
 
+        // 10. Intel/AMD RAPL package power & PL1/PL2 limits
+        let rapl = if config.rapl {
+            discover_rapl(&sysfs_root)
+        } else {
+            None
+        };
+        if rapl.is_some() {
+            info!("hardware backend: detected RAPL package domain");
+        }
+
         Self {
             config,
             sysfs_root,
@@ -227,6 +254,8 @@ impl HardwareBackend {
             fan_sensors,
             gpu_cards,
             nvme_temps,
+            rapl,
+            rapl_prev: Mutex::new(None),
         }
     }
 
@@ -539,6 +568,101 @@ fn discover_nvme_temps(sysfs: &Path) -> Vec<NvmeTempSensor> {
     out
 }
 
+fn discover_rapl(sysfs: &Path) -> Option<RaplDomain> {
+    let dir = sysfs.join("class/powercap/intel-rapl:0");
+    if !dir.is_dir() {
+        return None;
+    }
+
+    let energy_path = {
+        let p = dir.join("energy_uj");
+        fs::read_to_string(&p)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|_| p)
+    };
+    let max_energy_range_uj = fs::read_to_string(dir.join("max_energy_range_uj"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0);
+
+    let pl1_path = {
+        let p = dir.join("constraint_0_power_limit_uw");
+        fs::read_to_string(&p)
+            .ok()
+            .and_then(|s| parse_rapl_limit_watts(&s))
+            .map(|_| p)
+    };
+    let pl2_path = {
+        let p = dir.join("constraint_1_power_limit_uw");
+        fs::read_to_string(&p)
+            .ok()
+            .and_then(|s| parse_rapl_limit_watts(&s))
+            .map(|_| p)
+    };
+
+    if energy_path.is_none() && pl1_path.is_none() && pl2_path.is_none() {
+        return None;
+    }
+
+    let pl1_max_w = fs::read_to_string(dir.join("constraint_0_max_power_uw"))
+        .ok()
+        .and_then(|s| parse_rapl_limit_watts(&s))
+        .filter(|&w| w > 0.0)
+        .unwrap_or(65.0)
+        .clamp(15.0, 250.0);
+
+    let default_pl2_max = (pl1_max_w * 2.0).clamp(25.0, 300.0);
+    let pl2_max_w = fs::read_to_string(dir.join("constraint_1_max_power_uw"))
+        .ok()
+        .and_then(|s| parse_rapl_limit_watts(&s))
+        .filter(|&w| w > 0.0)
+        .map(|w| w.max(default_pl2_max).clamp(25.0, 300.0))
+        .unwrap_or(default_pl2_max);
+
+    Some(RaplDomain {
+        energy_path,
+        max_energy_range_uj,
+        pl1_path,
+        pl2_path,
+        pl1_max_w,
+        pl2_max_w,
+    })
+}
+
+/// Pure parser for RAPL `constraint_*_power_limit_uw` (microwatts -> Watts, 1 decimal).
+pub fn parse_rapl_limit_watts(raw: &str) -> Option<f64> {
+    parse_microwatts_to_watts(raw)
+}
+
+/// Computes average package power in Watts from two monotonic `energy_uj` samples,
+/// handling counter wrap-around at `max_energy_range_uj`. Rounded to 1 decimal place.
+pub fn compute_rapl_watts(
+    prev_uj: u64,
+    curr_uj: u64,
+    max_range_uj: Option<u64>,
+    dt_secs: f64,
+) -> Option<f64> {
+    if !dt_secs.is_finite() || dt_secs <= 0.0 {
+        return None;
+    }
+    let delta_uj = if curr_uj >= prev_uj {
+        curr_uj - prev_uj
+    } else {
+        let max_range = max_range_uj?;
+        if max_range > prev_uj {
+            (max_range - prev_uj).saturating_add(curr_uj)
+        } else {
+            return None;
+        }
+    };
+    let watts = (delta_uj as f64) / (dt_secs * 1_000_000.0);
+    if !watts.is_finite() || !(0.0..=1000.0).contains(&watts) {
+        return None;
+    }
+    Some((watts * 10.0).round() / 10.0)
+}
+
 /// Pure parser for Linux PSI files (`/proc/pressure/{cpu,memory,io}`).
 /// Extracts `some avg10=<f64>` and rounds to 2 decimal places.
 pub fn parse_psi_some_avg10(content: &str) -> Option<f64> {
@@ -696,6 +820,54 @@ impl SensorBackend for HardwareBackend {
             );
         }
 
+        if self.config.rapl {
+            if let Some(ref rapl) = self.rapl {
+                if rapl.energy_path.is_some() {
+                    sensors.push(
+                        SensorDescriptor::sensor("cpu_package_power", "CPU Package Power")
+                            .with_unit("W")
+                            .with_device_class("power")
+                            .with_state_class("measurement")
+                            .with_entity_category("diagnostic")
+                            .with_suggested_display_precision(1)
+                            .with_icon("mdi:flash"),
+                    );
+                }
+                // When `rapl_control` is true, PL1/PL2 are declared as self-reporting
+                // number entities in `commands()` instead to avoid unique_id collision.
+                if !self.config.rapl_control {
+                    if rapl.pl1_path.is_some() {
+                        sensors.push(
+                            SensorDescriptor::sensor(
+                                "cpu_power_limit_pl1",
+                                "CPU Power Limit (PL1)",
+                            )
+                            .with_unit("W")
+                            .with_device_class("power")
+                            .with_state_class("measurement")
+                            .with_entity_category("diagnostic")
+                            .with_suggested_display_precision(1)
+                            .with_icon("mdi:lightning-bolt"),
+                        );
+                    }
+                    if rapl.pl2_path.is_some() {
+                        sensors.push(
+                            SensorDescriptor::sensor(
+                                "cpu_power_limit_pl2",
+                                "CPU Power Limit (PL2)",
+                            )
+                            .with_unit("W")
+                            .with_device_class("power")
+                            .with_state_class("measurement")
+                            .with_entity_category("diagnostic")
+                            .with_suggested_display_precision(1)
+                            .with_icon("mdi:flash-alert"),
+                        );
+                    }
+                }
+            }
+        }
+
         sensors
     }
 
@@ -810,6 +982,52 @@ impl SensorBackend for HardwareBackend {
             }
         }
 
+        if self.config.rapl {
+            if let Some(ref rapl) = self.rapl {
+                if let Some(ref energy_path) = rapl.energy_path {
+                    if let Ok(raw) = self.read_sys_file(energy_path) {
+                        if let Ok(curr_uj) = raw.parse::<u64>() {
+                            let now = Instant::now();
+                            let prev = {
+                                let mut guard = self
+                                    .rapl_prev
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let old = *guard;
+                                *guard = Some((curr_uj, now));
+                                old
+                            };
+                            if let Some((prev_uj, prev_time)) = prev {
+                                let dt = now.saturating_duration_since(prev_time).as_secs_f64();
+                                if let Some(watts) = compute_rapl_watts(
+                                    prev_uj,
+                                    curr_uj,
+                                    rapl.max_energy_range_uj,
+                                    dt,
+                                ) {
+                                    states.push(SensorState::new("cpu_package_power", watts));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(ref pl1_path) = rapl.pl1_path {
+                    if let Ok(raw) = self.read_sys_file(pl1_path) {
+                        if let Some(w) = parse_rapl_limit_watts(&raw) {
+                            states.push(SensorState::new("cpu_power_limit_pl1", w));
+                        }
+                    }
+                }
+                if let Some(ref pl2_path) = rapl.pl2_path {
+                    if let Ok(raw) = self.read_sys_file(pl2_path) {
+                        if let Some(w) = parse_rapl_limit_watts(&raw) {
+                            states.push(SensorState::new("cpu_power_limit_pl2", w));
+                        }
+                    }
+                }
+            }
+        }
+
         states
     }
 }
@@ -891,6 +1109,39 @@ impl CommandBackend for HardwareBackend {
             }
         }
 
+        if self.config.rapl && self.config.rapl_control {
+            if let Some(ref rapl) = self.rapl {
+                if rapl.pl1_path.is_some() {
+                    cmds.push(
+                        CommandDescriptor::number(
+                            "cpu_power_limit_pl1",
+                            "CPU Power Limit (PL1)",
+                            3.0,
+                            rapl.pl1_max_w,
+                        )
+                        .with_unit("W")
+                        .with_step(0.5)
+                        .with_entity_category("config")
+                        .with_icon("mdi:lightning-bolt"),
+                    );
+                }
+                if rapl.pl2_path.is_some() {
+                    cmds.push(
+                        CommandDescriptor::number(
+                            "cpu_power_limit_pl2",
+                            "CPU Power Limit (PL2)",
+                            5.0,
+                            rapl.pl2_max_w,
+                        )
+                        .with_unit("W")
+                        .with_step(0.5)
+                        .with_entity_category("config")
+                        .with_icon("mdi:flash-alert"),
+                    );
+                }
+            }
+        }
+
         cmds
     }
 
@@ -966,6 +1217,74 @@ impl CommandBackend for HardwareBackend {
                 }
                 let khz = (mhz * 1000.0).round() as u64;
                 self.write_cpu_files("scaling_max_freq", &khz.to_string())?;
+                Ok(())
+            }
+            "cpu_power_limit_pl1" => {
+                if !self.config.rapl_control {
+                    return Err(anyhow::anyhow!("RAPL control is disabled in config"));
+                }
+                let rapl = self
+                    .rapl
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("no RAPL package domain detected"))?;
+                let pl1_path = rapl
+                    .pl1_path
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("no RAPL PL1 limit file detected"))?;
+                let watts = payload.trim().parse::<f64>()?;
+                if !watts.is_finite() || !(3.0..=rapl.pl1_max_w).contains(&watts) {
+                    return Err(anyhow::anyhow!(
+                        "cpu_power_limit_pl1 {watts} W outside allowed bounds 3.0-{} W",
+                        rapl.pl1_max_w
+                    ));
+                }
+                if let Some(ref pl2_path) = rapl.pl2_path {
+                    if let Ok(raw) = self.read_sys_file(pl2_path) {
+                        if let Some(current_pl2) = parse_rapl_limit_watts(&raw) {
+                            if watts > current_pl2 {
+                                return Err(anyhow::anyhow!(
+                                    "cpu_power_limit_pl1 {watts} W exceeds current PL2 {current_pl2} W — raise PL2 first"
+                                ));
+                            }
+                        }
+                    }
+                }
+                let uw = (watts * 1_000_000.0).round() as u64;
+                self.write_sys_file(pl1_path, &uw.to_string())?;
+                Ok(())
+            }
+            "cpu_power_limit_pl2" => {
+                if !self.config.rapl_control {
+                    return Err(anyhow::anyhow!("RAPL control is disabled in config"));
+                }
+                let rapl = self
+                    .rapl
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("no RAPL package domain detected"))?;
+                let pl2_path = rapl
+                    .pl2_path
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("no RAPL PL2 limit file detected"))?;
+                let watts = payload.trim().parse::<f64>()?;
+                if !watts.is_finite() || !(5.0..=rapl.pl2_max_w).contains(&watts) {
+                    return Err(anyhow::anyhow!(
+                        "cpu_power_limit_pl2 {watts} W outside allowed bounds 5.0-{} W",
+                        rapl.pl2_max_w
+                    ));
+                }
+                if let Some(ref pl1_path) = rapl.pl1_path {
+                    if let Ok(raw) = self.read_sys_file(pl1_path) {
+                        if let Some(current_pl1) = parse_rapl_limit_watts(&raw) {
+                            if watts < current_pl1 {
+                                return Err(anyhow::anyhow!(
+                                    "cpu_power_limit_pl2 {watts} W is below current PL1 {current_pl1} W — lower PL1 first"
+                                ));
+                            }
+                        }
+                    }
+                }
+                let uw = (watts * 1_000_000.0).round() as u64;
+                self.write_sys_file(pl2_path, &uw.to_string())?;
                 Ok(())
             }
             other => Err(anyhow::anyhow!("unknown hardware command: {other}")),
@@ -1065,6 +1384,15 @@ mod tests {
         fs::create_dir_all(&nvme_hwmon).unwrap();
         fs::write(nvme_hwmon.join("temp1_input"), "39150\n").unwrap();
 
+        // Intel RAPL package domain
+        let rapl_dir = sys.join("class/powercap/intel-rapl:0");
+        fs::create_dir_all(&rapl_dir).unwrap();
+        fs::write(rapl_dir.join("energy_uj"), "100000000\n").unwrap();
+        fs::write(rapl_dir.join("max_energy_range_uj"), "262143328850\n").unwrap();
+        fs::write(rapl_dir.join("constraint_0_power_limit_uw"), "15000000\n").unwrap();
+        fs::write(rapl_dir.join("constraint_0_max_power_uw"), "25000000\n").unwrap();
+        fs::write(rapl_dir.join("constraint_1_power_limit_uw"), "25000000\n").unwrap();
+
         (dir, sys, proc)
     }
 
@@ -1080,6 +1408,8 @@ mod tests {
             fans: true,
             gpu: true,
             nvme_temp: true,
+            rapl: true,
+            rapl_control: true,
         }
     }
 
@@ -1103,6 +1433,7 @@ mod tests {
             "gpu_card0_temperature",
             "gpu_card0_power",
             "nvme0_temperature",
+            "cpu_package_power",
         ] {
             assert!(
                 sensor_ids.contains(expected),
@@ -1117,6 +1448,8 @@ mod tests {
             "cpu_energy_performance_preference",
             "cpu_min_freq",
             "cpu_max_freq",
+            "cpu_power_limit_pl1",
+            "cpu_power_limit_pl2",
         ] {
             assert!(
                 cmd_ids.contains(expected),
@@ -1138,7 +1471,9 @@ mod tests {
                 "cpu_governor"
                 | "cpu_energy_performance_preference"
                 | "cpu_min_freq"
-                | "cpu_max_freq" => Some("config"),
+                | "cpu_max_freq"
+                | "cpu_power_limit_pl1"
+                | "cpu_power_limit_pl2" => Some("config"),
                 _ => None,
             };
             assert_eq!(
@@ -1316,10 +1651,94 @@ mod tests {
             fans: false,
             gpu: false,
             nvme_temp: false,
+            rapl: false,
+            rapl_control: false,
         };
         let backend = HardwareBackend::with_roots(cfg, sys, proc);
         let sensor_ids: Vec<String> = backend.sensors().into_iter().map(|s| s.id).collect();
         assert_eq!(sensor_ids, vec!["cpu_temperature"]);
         assert!(backend.commands().is_empty());
+    }
+
+    #[test]
+    fn compute_rapl_watts_handles_normal_wrap_and_invalid_samples() {
+        // 15 J over 1 s = 15.0 W
+        assert_eq!(
+            compute_rapl_watts(10_000_000, 25_000_000, Some(100_000_000), 1.0),
+            Some(15.0)
+        );
+        // Counter wrap-around across 100_000_000: (100M - 95M) + 7M = 12M uJ over 2 s = 6.0 W
+        assert_eq!(
+            compute_rapl_watts(95_000_000, 7_000_000, Some(100_000_000), 2.0),
+            Some(6.0)
+        );
+        // Wrap with no max_range_uj cannot be computed
+        assert_eq!(compute_rapl_watts(95_000_000, 7_000_000, None, 1.0), None);
+        // Zero / negative dt rejected
+        assert_eq!(
+            compute_rapl_watts(10_000_000, 20_000_000, Some(100_000_000), 0.0),
+            None
+        );
+        assert_eq!(
+            compute_rapl_watts(10_000_000, 20_000_000, Some(100_000_000), -1.0),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn rapl_readonly_vs_control_and_power_limit_writes() {
+        let (_dir, sys, proc) = synthetic_tree();
+        let rapl_dir = sys.join("class/powercap/intel-rapl:0");
+
+        // Read-only mode: PL1/PL2 are sensors, not commands.
+        let mut ro_cfg = all_enabled_config();
+        ro_cfg.rapl_control = false;
+        let ro_backend = HardwareBackend::with_roots(ro_cfg, sys.clone(), proc.clone());
+        let ro_sensors: HashSet<String> = ro_backend.sensors().into_iter().map(|s| s.id).collect();
+        let ro_cmds: HashSet<String> = ro_backend.commands().into_iter().map(|c| c.id).collect();
+        assert!(ro_sensors.contains("cpu_package_power"));
+        assert!(ro_sensors.contains("cpu_power_limit_pl1"));
+        assert!(ro_sensors.contains("cpu_power_limit_pl2"));
+        assert!(!ro_cmds.contains("cpu_power_limit_pl1"));
+        assert!(!ro_cmds.contains("cpu_power_limit_pl2"));
+        ro_backend
+            .handle("cpu_power_limit_pl1", "12")
+            .await
+            .expect_err("rapl_control disabled");
+
+        // Control mode: PL1/PL2 are commands and validate bounds + cross-ordering.
+        let backend = HardwareBackend::with_roots(all_enabled_config(), sys, proc);
+        // Baseline poll seeds rapl_prev; second poll after advancing energy_uj emits Watts.
+        let first = backend.poll().await;
+        assert!(!first.iter().any(|s| s.id == "cpu_package_power"));
+        assert_eq!(
+            first
+                .iter()
+                .find(|s| s.id == "cpu_power_limit_pl1")
+                .map(|s| &s.value),
+            Some(&serde_json::json!(15.0))
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(rapl_dir.join("energy_uj"), "100250000\n").unwrap();
+        let second = backend.poll().await;
+        assert!(second.iter().any(|s| s.id == "cpu_package_power"));
+
+        // Out-of-bounds and PL1 > PL2 rejected
+        backend.handle("cpu_power_limit_pl1", "1.0").await.unwrap_err();
+        backend.handle("cpu_power_limit_pl1", "30.0").await.unwrap_err();
+        backend.handle("cpu_power_limit_pl2", "10.0").await.unwrap_err();
+
+        // Valid writes
+        backend.handle("cpu_power_limit_pl1", "12.5").await.unwrap();
+        assert_eq!(
+            fs::read_to_string(rapl_dir.join("constraint_0_power_limit_uw")).unwrap(),
+            "12500000"
+        );
+        backend.handle("cpu_power_limit_pl2", "22.0").await.unwrap();
+        assert_eq!(
+            fs::read_to_string(rapl_dir.join("constraint_1_power_limit_uw")).unwrap(),
+            "22000000"
+        );
     }
 }

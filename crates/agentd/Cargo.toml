@@ -21,6 +21,7 @@ ha-agent-backend-gamescope.workspace = true
 ha-agent-backend-lutris.workspace = true
 ha-agent-backend-launcher.workspace = true
 ha-agent-backend-hardware.workspace = true
+ha-agent-backend-tcxwave.workspace = true
 ha-agent-backend-audio.workspace = true
 ha-agent-backend-wayland.workspace = true
 ha-agent-backend-systemd.workspace = true

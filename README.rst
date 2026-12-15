@@ -253,10 +253,20 @@ Built in:
   session switch" for the design.
 - **backend-hardware** (``crates/backend-hardware``): CPU temperature,
   backlight brightness, CPU governor, energy performance preference, CPU
-  min/max frequency controls, Linux PSI stall pressure
+  min/max frequency controls, Intel/AMD RAPL package power and opt-in PL1/PL2
+  power-limit controls, Linux PSI stall pressure
   (``/proc/pressure/{cpu,memory,io}``), hwmon fan speeds, AMD/Intel DRM GPU
   utilisation/temperature/power, and NVMe temperatures via sysfs and procfs.
   Backlight writes touch ``brightness`` only and never ``bl_power``.
+- **backend-tcxwave** (``crates/backend-tcxwave``): Toshiba TCxWave 6140-E45
+  POS hardware support (auto-detected strictly via USB ``0f66:4500`` or 6140
+  DMI plus ``i801_smbus``). Exposes ATmega168P front control panel telemetry
+  and controls (Power-On Hours, firmware version, LED modes and brightness,
+  standby Power LED level, capacitive touch button locks), 2x20 customer LCD
+  ``notify``/``text``/``clear`` controls, NCT6793D ``pwm4`` customer display
+  backlight ``light``, and read-only MSR health status. Hard-blocks firmware
+  upgrade Interface 03 (``Usage 0xA000``), MCU resets, bootloader entry and
+  Power-On Hours wipes.
 - **backend-audio** (``crates/backend-audio``): ``webcam_in_use`` (hybrid
   ``/proc/*/fd`` ``/dev/video*`` scan and PipeWire detection),
   ``microphone_in_use``, PipeWire/PulseAudio volume, mute and default output
@@ -539,6 +549,14 @@ Active: always enabled; each sensor appears only when its sysfs node exists.
      - select (+ paired sensor)
      - Set CPU Energy Preference
      - options read from ``energy_performance_available_preferences``
+   * - |i-pulse-l| |i-pulse-d| ``cpu_package_power``
+     - sensor
+     - CPU Package Power
+     - W, computed from ``intel-rapl:0/energy_uj`` when readable
+   * - |i-sliders-l| |i-sliders-d| ``cpu_power_limit_pl1`` / ``cpu_power_limit_pl2``
+     - sensor (or number when ``rapl_control = true``)
+     - CPU Power Limit (PL1 / PL2)
+     - W, reads/writes ``constraint_{0,1}_power_limit_uw``
 
 Writes (brightness, governor, EPP) go straight to the sysfs nodes and need
 permission on them — the NixOS module ships a udev rule granting the video

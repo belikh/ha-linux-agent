@@ -11,6 +11,7 @@ use ha_agent_backend_network::NetworkBackend;
 use ha_agent_backend_niri::NiriBackend;
 use ha_agent_backend_syncthing::SyncthingBackend;
 use ha_agent_backend_systemd::SystemdBackend;
+use ha_agent_backend_tcxwave::TcxWaveBackend;
 use ha_agent_backend_updates::UpdatesBackend;
 use ha_agent_backend_wayland::WaylandBackend;
 use ha_agent_backend_zfs::ZfsBackend;
@@ -144,6 +145,32 @@ async fn build_backends(
         }
         report.push(BackendInfo {
             name: "hardware",
+            enabled,
+            detected,
+            sensors: s,
+            commands: c,
+        });
+    }
+
+    {
+        let enabled = config.backends.tcxwave.enable;
+        let detected = TcxWaveBackend::detect();
+        let (mut s, mut c) = (0, 0);
+        if enabled && detected {
+            let backend = Arc::new(TcxWaveBackend::new(config.backends.tcxwave.clone()));
+            if !backend.is_empty() {
+                s = backend.sensors().len();
+                c = backend.commands().len();
+                if s > 0 {
+                    sensor_backends.push(Box::new(backend.clone()));
+                }
+                if c > 0 {
+                    command_backends.push(Box::new(backend));
+                }
+            }
+        }
+        report.push(BackendInfo {
+            name: "tcxwave",
             enabled,
             detected,
             sensors: s,
@@ -690,6 +717,101 @@ async fn run_doctor(config_path: &Path) -> anyhow::Result<()> {
         }
     } else {
         report("WARN", "sysfs.cpufreq", "cpufreq sysfs interface not present");
+    }
+
+    // 5b. Intel/AMD RAPL package power & limit permissions
+    let rapl_dir = Path::new("/sys/class/powercap/intel-rapl:0");
+    if rapl_dir.is_dir() {
+        let energy_readable = std::fs::read_to_string(rapl_dir.join("energy_uj")).is_ok();
+        let pl1_writable = std::fs::OpenOptions::new()
+            .write(true)
+            .open(rapl_dir.join("constraint_0_power_limit_uw"))
+            .is_ok();
+        if energy_readable && pl1_writable {
+            report(
+                "PASS",
+                "sysfs.rapl",
+                "intel-rapl:0 energy_uj readable and PL1 limit writable",
+            );
+        } else if energy_readable {
+            report(
+                "PASS",
+                "sysfs.rapl",
+                "intel-rapl:0 energy_uj readable (PL1/PL2 limits read-only)",
+            );
+        } else {
+            report(
+                "WARN",
+                "sysfs.rapl",
+                "intel-rapl:0 present but energy_uj is not readable (add udev rule for video group if RAPL telemetry is desired)",
+            );
+        }
+    }
+
+    // 5c. Toshiba TCxWave 6140-E45 hardware permissions (only when detected)
+    if TcxWaveBackend::detect() {
+        let lcd = Path::new("/dev/tcxwave-lcd");
+        if lcd.exists() {
+            let ok = std::fs::OpenOptions::new().read(true).write(true).open(lcd).is_ok();
+            if ok {
+                report("PASS", "tcxwave.lcd", "/dev/tcxwave-lcd is accessible");
+            } else {
+                report(
+                    "WARN",
+                    "tcxwave.lcd",
+                    "/dev/tcxwave-lcd exists but is not rw — add agent user to plugdev group",
+                );
+            }
+        } else {
+            report(
+                "WARN",
+                "tcxwave.lcd",
+                "/dev/tcxwave-lcd not found (install 99-toshiba-tcxwave.rules)",
+            );
+        }
+
+        if let Some(bus) = ha_agent_backend_tcxwave::cp::discover_i801_bus(Path::new("/sys")) {
+            let i2c_path = format!("/dev/i2c-{bus}");
+            let ok = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&i2c_path)
+                .is_ok();
+            if ok {
+                report("PASS", "tcxwave.i2c", &format!("{i2c_path} (i801_smbus) is accessible"));
+            } else {
+                report(
+                    "WARN",
+                    "tcxwave.i2c",
+                    &format!("{i2c_path} is not rw — load i2c-dev and add agent user to i2c group"),
+                );
+            }
+        } else {
+            report("WARN", "tcxwave.i2c", "SMBus I801 adapter not found (load i2c-i801)");
+        }
+
+        if let Some(pwm4) = ha_agent_backend_tcxwave::display::discover_nct_pwm4(Path::new("/sys")) {
+            let ok = std::fs::OpenOptions::new().write(true).open(&pwm4).is_ok();
+            if ok {
+                report(
+                    "PASS",
+                    "tcxwave.pwm4",
+                    &format!("{} is writable", pwm4.display()),
+                );
+            } else {
+                report(
+                    "WARN",
+                    "tcxwave.pwm4",
+                    &format!("{} is read-only — add udev video-group rule", pwm4.display()),
+                );
+            }
+        } else {
+            report(
+                "WARN",
+                "tcxwave.pwm4",
+                "nct6793 pwm4 not found (boot with acpi_enforce_resources=lax and load nct6775)",
+            );
+        }
     }
 
     // 6. Wayland env

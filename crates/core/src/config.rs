@@ -212,6 +212,8 @@ pub struct BackendsConfig {
     pub containers: ContainersBackendConfig,
     #[serde(default)]
     pub updates: UpdatesBackendConfig,
+    #[serde(default)]
+    pub tcxwave: TcxWaveBackendConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -247,6 +249,15 @@ pub struct HardwareBackendConfig {
     /// NVMe composite temperature sensors via hwmon.
     #[serde(default = "default_true")]
     pub nvme_temp: bool,
+    /// Intel/AMD RAPL package power telemetry (`energy_uj` -> Watts) and
+    /// read-only PL1/PL2 power-limit sensors via `/sys/class/powercap/intel-rapl:0`.
+    #[serde(default = "default_true")]
+    pub rapl: bool,
+    /// Opt-in write controls (`number` entities) for RAPL PL1/PL2 package power
+    /// limits (`constraint_{0,1}_power_limit_uw`). Default false so non-root
+    /// hosts do not expose controls that fail with EACCES.
+    #[serde(default)]
+    pub rapl_control: bool,
 }
 
 impl Default for HardwareBackendConfig {
@@ -262,6 +273,55 @@ impl Default for HardwareBackendConfig {
             fans: true,
             gpu: true,
             nvme_temp: true,
+            rapl: true,
+            rapl_control: false,
+        }
+    }
+}
+
+/// Toshiba TCxWave 6140-E45 POS hardware backend: ATmega168P front control
+/// panel over Intel i801 SMBus (`0x20`), 2x20 customer LCD (`0f66:4500` If 2),
+/// NCT6793D `pwm4` LCD backlight, and read-only MSR status (`0f66:4500` If 1).
+#[derive(Debug, Clone, Deserialize)]
+pub struct TcxWaveBackendConfig {
+    #[serde(default = "default_true")]
+    pub enable: bool,
+    /// ATmega168P front control panel (POH, firmware, LEDs, capacitive button locks).
+    #[serde(default = "default_true")]
+    pub front_panel: bool,
+    /// Integrated 2x20 customer LCD (`0f66:4500` Interface 02).
+    #[serde(default = "default_true")]
+    pub customer_display: bool,
+    /// Read-only status query on MSR (`0f66:4500` Interface 01, `0x00 0x20 0x00`).
+    /// Never switches Interface 01 out of keyboard-wedge mode.
+    #[serde(default = "default_true")]
+    pub msr_status: bool,
+    /// Expose NCT6793D hwmon `pwm4` (Bank 8 Reg 0x09) as a dimmable 2x20 LCD backlight.
+    #[serde(default = "default_true")]
+    pub lcd_backlight_pwm: bool,
+    /// Optional explicit I2C bus number (e.g. `1` for `/dev/i2c-1`). Auto-detects
+    /// Intel `i801_smbus` when unset.
+    #[serde(default)]
+    pub i2c_bus: Option<u32>,
+    /// Optional explicit 2x20 LCD hidraw path (prefers `/dev/tcxwave-lcd`).
+    #[serde(default)]
+    pub lcd_hidraw: Option<String>,
+    /// Optional explicit MSR hidraw path (prefers `/dev/tcxwave-msr`).
+    #[serde(default)]
+    pub msr_hidraw: Option<String>,
+}
+
+impl Default for TcxWaveBackendConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            front_panel: true,
+            customer_display: true,
+            msr_status: true,
+            lcd_backlight_pwm: true,
+            i2c_bus: None,
+            lcd_hidraw: None,
+            msr_hidraw: None,
         }
     }
 }
@@ -595,6 +655,15 @@ mod tests {
         assert!(cfg.backends.hardware.fans);
         assert!(cfg.backends.hardware.gpu);
         assert!(cfg.backends.hardware.nvme_temp);
+        assert!(cfg.backends.hardware.rapl);
+        assert!(!cfg.backends.hardware.rapl_control);
+
+        assert!(cfg.backends.tcxwave.enable);
+        assert!(cfg.backends.tcxwave.front_panel);
+        assert!(cfg.backends.tcxwave.customer_display);
+        assert!(cfg.backends.tcxwave.msr_status);
+        assert!(cfg.backends.tcxwave.lcd_backlight_pwm);
+        assert_eq!(cfg.backends.tcxwave.i2c_bus, None);
 
         assert!(cfg.backends.audio.enable);
         assert!(cfg.backends.audio.privacy);
